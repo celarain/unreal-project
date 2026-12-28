@@ -50,7 +50,7 @@ def git(path, *args):
 
 def choose_port(root):
     reserved = set()
-    for path in root.glob("*/.claude/launch.json"):
+    for path in root.glob("*-wiki/config.json"):
         try:
             reserved.update(int(p) for p in re.findall(r'"port"\s*:\s*(\d+)', path.read_text("utf-8-sig")))
         except (OSError, UnicodeError):
@@ -67,34 +67,136 @@ def choose_port(root):
     raise SystemExit("No available wiki port")
 
 
-def ue_files(folder, name, version):
-    """Plan a fresh C++ starter without changing existing game files."""
+def third_person_files(engine, name, version, guid):
+    """Plan a local copy of Epic's installed Blueprint template, never bundle it in the skill."""
+    root = engine.resolve()
+    template = root/"Templates/TP_ThirdPersonBP"
+    resources = root/"Templates/TemplateResources/High"
+
+    def required(path):
+        if not path.is_file() or path.resolve() != path:
+            raise SystemExit(f"Missing or linked Unreal template file: {path}")
+        return path.read_text("utf-8-sig")
+
+    build = json.loads(required(root/"Engine/Build/Build.version"))
+    installed = f"{build.get('MajorVersion')}.{build.get('MinorVersion')}"
+    if installed != version:
+        raise SystemExit(f"Installed engine {installed} does not match --engine-version {version}.")
+    project = json.loads(required(template/"TP_ThirdPersonBP.uproject"))
+    if not isinstance(project, dict) or not project.get("FileVersion") or project.get("Modules"):
+        raise SystemExit("Expected the content-only TP_ThirdPersonBP descriptor.")
+    project["EngineAssociation"] = version
+    files = {name+".uproject": json.dumps(project, ensure_ascii=False, indent=2)}
+    configs = ("DefaultEngine.ini", "DefaultGame.ini", "DefaultInput.ini", "DefaultEditor.ini")
+    for filename in configs:
+        config = required(template/"Config"/filename)
+        # Shared packs are already mounted in Content. Do not trigger another import at startup.
+        config = re.sub(r"(?ims)^[ \t]*\[StartupActions\][^\n]*\n.*?(?=^[ \t]*\[|\Z)", "", config)
+        config = re.sub(r"(?im)^[ \t]*[+\-]?(?:InsertPack|bAddPacks|AddPacks)\s*=.*$", "", config)
+        config = re.sub(r"(?i)TP_ThirdPersonBP", name, config)
+        config = re.sub(r"(?im)^ProjectID\s*=.*$", "ProjectID="+guid, config)
+        config = re.sub(r"(?im)^ProjectName\s*=.*$", "ProjectName="+name, config)
+        if filename == "DefaultEngine.ini":
+            match = re.search(r"(?im)^GameDefaultMap\s*=\s*(/Game/[A-Za-z0-9_/]+)", config)
+            if not match:
+                raise SystemExit("The installed template has no local game map.")
+            game_map = match.group(1)
+        if filename == "DefaultEditor.ini":
+            config = re.sub(r"(?im)^SimpleMapName\s*=.*$", "SimpleMapName="+game_map, config)
+        files["Config/"+filename] = config
+
+    packs = [(template/"Content", Path("Content"))]
+    for pack in ("Characters", "LevelPrototyping", "Input"):
+        packs.append((resources/pack/"Content", Path("Content")/pack))
+    for content, mount in packs:
+        if not content.is_dir() or content.resolve() != content:
+            raise SystemExit(f"Missing or linked template content: {content}")
+        count = 0
+        for path in sorted(content.rglob("*")):
+            if path.resolve() != path or path.is_symlink():
+                raise SystemExit(f"Linked template content: {path}")
+            if not path.is_file() or path.suffix.lower() not in (".uasset", ".umap", ".ubulk", ".uexp"):
+                continue
+            rel = (mount/path.relative_to(content)).as_posix()
+            if rel in files or path.stat().st_size == 0:
+                raise SystemExit(f"Duplicate or empty template asset: {rel}")
+            files[rel] = path
+            count += 1
+        if not count:
+            raise SystemExit(f"Missing template assets in {content}.")
+    if "Content/"+game_map[len("/Game/"):]+".umap" not in files:
+        raise SystemExit("The default map is missing from the installed template.")
+    return files
+
+
+def ue_files(folder, name, version, third_person_template=None):
+    """Preflight every destination before copying any file."""
     if list(folder.glob("*.uproject")) or (folder/"ProjectSettings/ProjectVersion.txt").exists():
         raise SystemExit("This folder already contains a game project. Inspect it before integrating.")
     templates = ASSETS/"ue5"
     tokens = {"__NAME__": validate_name(name), "__ENGINE__": version, "__GUID__": uuid.uuid4().hex.upper()}
-    plan = {}
+    files = {}
+    if third_person_template:
+        files = third_person_files(third_person_template, name, version, tokens["__GUID__"])
     for path in sorted(templates.rglob("*.tpl")):
         rel = path.relative_to(templates).with_suffix("").as_posix().replace("__NAME__", name)
-        dest = folder/rel
-        if dest.resolve() != dest or dest.is_symlink():
-            raise SystemExit(f"Linked project path: {dest}")
-        if rel in (".gitignore", ".gitattributes") and dest.is_file():
-            if rel == ".gitignore":
-                for cache in ("Binaries", "DerivedDataCache", "Intermediate", "Saved"):
-                    if subprocess.run(["git", "-C", str(folder), "check-ignore", "-q", "--no-index",
-                                       cache+"/example"]).returncode != 0:
-                        raise SystemExit(f"Add /{cache}/ to your existing .gitignore first.")
+        if third_person_template and rel not in (".gitignore", ".gitattributes"):
             continue
-        if os.path.lexists(dest) or any(p.exists() and not p.is_dir() for p in dest.parents):
-            raise SystemExit(f"Cannot add {rel} without a conflict. No files written.")
         text = path.read_text("utf8")
         for token, value in tokens.items():
             text = text.replace(token, value)
-        plan[dest] = text
-    if folder/(name+".uproject") not in plan:
+        files[rel] = text
+    if name+".uproject" not in files:
         raise SystemExit("Missing UE5 starter templates.")
+
+    plan = {}
+    for rel, value in files.items():
+        dest = folder/rel
+        if (not dest.is_relative_to(folder) or dest.resolve() != dest or dest.is_symlink()
+                or dest in plan or ".git" in dest.relative_to(folder).parts):
+            raise SystemExit(f"Unsafe or duplicate project path: {dest}")
+        if rel == ".gitignore" and dest.is_file():
+            for cache in ("Binaries", "DerivedDataCache", "Intermediate", "Saved"):
+                if subprocess.run(["git", "-C", str(folder), "check-ignore", "-q", "--no-index",
+                                   cache+"/example"]).returncode != 0:
+                    raise SystemExit(f"Add /{cache}/ to your existing .gitignore first.")
+            continue
+        if rel == ".gitattributes" and dest.is_file():
+            if dest.stat().st_nlink != 1:
+                raise SystemExit(f"Cannot update linked attributes: {dest}")
+            previous = dest.read_bytes()
+            rules = previous.decode("utf-8-sig").splitlines()
+            patterns = {line.split()[0] for line in rules if line.strip()}
+            additions = [line for line in value.splitlines() if line.endswith(" binary")
+                         and line.split()[0] not in patterns]
+            if additions:
+                # Preserve all prior bytes, including custom filters, line endings and the optional BOM.
+                newline = b"\r\n" if b"\r\n" in previous else b"\n"
+                prefix = newline if previous and not previous.endswith(b"\n") else b""
+                plan[dest] = (previous, prefix+newline.join(row.encode() for row in additions)+newline)
+            continue
+        if os.path.lexists(dest) or any(p.exists() and not p.is_dir() for p in dest.parents):
+            raise SystemExit(f"Cannot add {rel} without a conflict. No files written.")
+        plan[dest] = value
     return plan
+
+
+def apply_files(plan):
+    """Create files exclusively. Only append absent binary patterns to existing attributes."""
+    for dest, value in plan.items():
+        if isinstance(value, tuple):
+            previous, extra = value
+            if (dest.name != ".gitattributes" or dest.resolve() != dest or dest.stat().st_nlink != 1
+                    or dest.read_bytes() != previous):
+                raise SystemExit(f"File changed while preparing the project: {dest}")
+            with dest.open("ab") as stream:
+                stream.write(extra)
+        elif isinstance(value, Path):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with value.open("rb") as source, dest.open("xb") as target:
+                shutil.copyfileobj(source, target)
+        else:
+            write(dest, value)
 
 
 def local_data(game, language, name, card):
@@ -149,7 +251,9 @@ def create(args):
         raise SystemExit("--tagline requires --concept")
     if args.concept:
         runpy.run_path(str(ASSETS/"identity.py"))["validate"](args.concept, args.tagline or slug, 72)
-    plan = {} if args.concept_only else ue_files(game, name, args.engine_version)
+    if args.concept_only and args.third_person_template:
+        raise SystemExit('--third-person-template requires --engine-version.')
+    plan = {} if args.concept_only else ue_files(game, name, args.engine_version, args.third_person_template)
     port = choose_port(root)
     root.mkdir(parents=True, exist_ok=True)
     for repo in (game, wiki):
@@ -161,21 +265,21 @@ def create(args):
     for tool in WIKI_TOOLS:
         write(wiki/"tools"/tool,(ASSETS/tool).read_text("utf8"))
     dump(wiki/"config.json",{"name":name,"port":port,"slug":slug,"language":args.language})
-    dump(game/".claude/launch.json",{"version":"0.0.1","configurations":[
-        {"name":"wiki","runtimeExecutable":"python","runtimeArgs":["../"+slug+"-wiki/tools/wiki_server.py",str(port)],"port":port}]})
+    if args.claude_adapter:
+        write(game/"CLAUDE.md", "@AGENTS.md")
+        dump(game/".claude/launch.json", {"version":"0.0.1","configurations":[
+            {"name":"wiki","runtimeExecutable":"python","runtimeArgs":["../"+slug+"-wiki/tools/wiki_server.py",str(port)],"port":port}]})
     docs = json.loads((ASSETS/f"wiki.{args.language}.json").read_text("utf8"))
     for rel, text in docs.items():
         text = text.replace("__SLUG__",slug).replace("__NAME__",name).replace("__PORT__",str(port))
         write((game if rel=="AGENTS.md" else wiki/"docs")/rel,text)
-    write(game/"CLAUDE.md", "@AGENTS.md")
     if args.concept:
         subprocess.run([sys.executable, "-B", "tools/identity.py", "--concept", str(args.concept.resolve()),
                         "--tagline", args.tagline or name], cwd=wiki, check=True)
     title = "Set up and verify the project" if args.language == "en" else "Preparar y verificar el proyecto"
     subprocess.run([sys.executable,"-B","tools/card.py","new","--lane","motor","--state","doing",
                     "--title",title,"--quote",args.brief],cwd=wiki,check=True)
-    for dest, text in plan.items():
-        write(dest, text)
+    apply_files(plan)
     subprocess.run([sys.executable, "-B", "tools/wiki_server.py", "--build"], cwd=wiki, check=True)
     handoff(game)
 
@@ -220,10 +324,9 @@ def scaffold(args):
         raise SystemExit(f"Card {number} must be in progress.")
     if list(game.glob("*.uproject")) or (game/"ProjectSettings/ProjectVersion.txt").exists():
         raise SystemExit("The primary repository already contains a game project.")
-    plan = ue_files(folder, config["name"], args.engine_version)
+    plan = ue_files(folder, config["name"], args.engine_version, args.third_person_template)
     local_data(game, config["language"], config["name"], number)
-    for dest, text in plan.items():
-        write(dest, text)
+    apply_files(plan)
     handoff(folder)
 
 
@@ -305,6 +408,7 @@ def engine_state(folder):
     if not isinstance(descriptor, dict):
         raise SystemExit(f"Invalid .uproject descriptor: {project}")
     return {"phase": "unreal", "uproject": str(project),
+            "project_type": "cpp" if descriptor.get("Modules") else "blueprint",
             "engine_version": descriptor.get("EngineAssociation") or None}
 
 
@@ -346,7 +450,7 @@ def status(folder):
         release = windows_release(wiki, data, cfg)
         if release:
             print("Windows", json.dumps(release, ensure_ascii=False))
-    for p in (game/".claude/launch.json", wiki/"docs/ShipBoard.md",
+    for p in (wiki/"config.json", wiki/"docs/ShipBoard.md",
               game.parent/("cola_editores_"+game.name+".txt")):
         if p.is_file():
             text = p.read_text("utf-8-sig", errors="replace")
@@ -369,11 +473,15 @@ if __name__ == "__main__":
     phase = new.add_mutually_exclusive_group(required=True)
     phase.add_argument("--concept-only", action="store_true", help="Prepare the workspace without engine files")
     phase.add_argument("--engine-version", type=engine_version, metavar="5.N")
-    add = commands.add_parser("scaffold", help="Add the C++ starter in a concept game's card worktree")
+    add = commands.add_parser("scaffold", help="Add a UE5 starter in a concept game's card worktree")
     add.add_argument("game", type=Path, metavar="WORKTREE")
     add.add_argument("--engine-version", type=engine_version, required=True, metavar="5.N")
+    for action in (new, add):
+        action.add_argument("--third-person-template", type=Path, metavar="UE_ROOT",
+                            help="Use the local TP_ThirdPersonBP template and its three High packs")
     new.add_argument("--language", choices=("en","es"), default="en", help="Wiki language (default: en)")
     new.add_argument("--brief",required=True)
+    new.add_argument("--claude-adapter", action="store_true", help="Also generate an optional CLAUDE.md import and wiki launch configuration")
     new.add_argument("--concept", type=Path, help="Local concept image for the wiki")
     new.add_argument("--tagline", help="Short game premise for the wiki")
     for mode in ("storage", "clean"):

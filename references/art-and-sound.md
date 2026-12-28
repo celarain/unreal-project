@@ -12,4 +12,4 @@ Guarda una referencia aprobada y una hoja de escala con color, materiales y silu
 
 ## Audio
 
-Documenta propósito, variaciones y origen. Usa el flujo de audio autorizado y la herramienta Sound para música original cuando esté disponible por defecto. Conserva fuentes y licencias. Distingue sonidos de interfaz, ambiente, diálogo y música. Prueba atenuación, concurrencia, bucles, mezcla y subtítulos. Las pruebas automáticas no deben sonar en la sesión del usuario.
+Documenta propósito, variaciones y origen. Usa el flujo de audio autorizado del proyecto y respeta las preferencias y los permisos del entorno. Conserva fuentes y licencias. Distingue sonidos de interfaz, ambiente, diálogo y música. Prueba atenuación, concurrencia, bucles, mezcla y subtítulos. Las pruebas automáticas no deben sonar en la sesión del usuario.

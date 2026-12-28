@@ -43,9 +43,24 @@ class ProjectTests(unittest.TestCase):
         (self.game/"Conceptos").mkdir()
         (self.game/"Conceptos/notebook.txt").write_text("untouched", encoding="utf8")
         (self.game/".gitattributes").write_text("*.png binary\n", encoding="utf8")
-        self.git("add", "--", "AGENTS.md", "CLAUDE.md", ".gitattributes", "Conceptos", ".claude")
+        self.git("add", "--", "AGENTS.md", ".gitattributes", "Conceptos")
         self.git("commit", "-m", "0001 Concept")
         self.git("worktree", "add", "-b", "card/0001", self.card, "main")
+
+    def test_portable_by_default(self):
+        self.create("--concept-only")
+        self.assertFalse((self.game/".claude").exists())
+        self.assertFalse((self.game/"CLAUDE.md").exists())
+        self.assertFalse((self.game/".codex").exists())
+        info = json.loads(self.cli("handoff", self.game))
+        self.assertEqual(info["phase"], "concept")
+
+    def test_opt_in_import(self):
+        self.create("--concept-only", "--claude-adapter")
+        self.assertEqual((self.game/"CLAUDE.md").read_text().strip(), "@AGENTS.md")
+        launch = json.loads((self.game/".claude/launch.json").read_text())
+        self.assertEqual(launch["configurations"][0]["name"], "wiki")
+        self.assertEqual(json.loads(self.cli("handoff", self.game))["phase"], "concept")
 
     def test_preflight(self):
         self.create(fail=True)
@@ -125,10 +140,93 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(meta["engine_version"], "5.6")
         self.assertIn("EmberIsle.uproject", self.cli("status", self.card))
         self.assertEqual((self.card/"Conceptos/notebook.txt").read_text("utf8"), "untouched")
-        self.assertEqual((self.card/".gitattributes").read_text("utf8"), "*.png binary\n")
+        self.assertEqual((self.card/".gitattributes").read_text("utf8"),
+                         "*.png binary\n*.uasset binary\n*.umap binary\n")
         self.assertFalse(list(self.game.glob("*.uproject")))
         self.assertEqual(wiki_before, {p: p.read_bytes() for p in self.wiki.rglob("*") if p.is_file()})
         self.cli("scaffold", self.card, *args, fail=True)
+
+    def local_blueprint_template(self):
+        """Generate inert fixtures. No engine install or third-party assets are required."""
+        engine = self.root/"Local Engine"
+        template = engine/"Templates/TP_ThirdPersonBP"
+        build = engine/"Engine/Build/Build.version"
+        build.parent.mkdir(parents=True)
+        build.write_text('{"MajorVersion":5,"MinorVersion":9}', encoding="utf8")
+        (template/"Config").mkdir(parents=True)
+        (template/"TP_ThirdPersonBP.uproject").write_text(
+            '{"FileVersion":3,"Plugins":[{"Name":"ExamplePlugin","Enabled":true}]}', encoding="utf8")
+        (template/"Config/DefaultEngine.ini").write_text(
+            "[URL]\nGameName=TP_ThirdPersonBP\n[StartupActions]\n+InsertPack=Example.upack\n"
+            "[Maps]\nGameDefaultMap=/Game/ThirdPerson/TestMap.TestMap\n", encoding="utf8")
+        (template/"Config/DefaultGame.ini").write_text(
+            "[Game]\nProjectID=old\nProjectName=old\n[StartupActions]\nbAddPacks=True\n", encoding="utf8")
+        (template/"Config/DefaultEditor.ini").write_text("[Ed]\nSimpleMapName=/Game/Old\n", encoding="utf8")
+        (template/"Config/DefaultInput.ini").write_text("[Controls]\n", encoding="utf8")
+        (template/"Config/TemplateDefs.ini").write_text("do not copy", encoding="utf8")
+        (template/"Content/ThirdPerson").mkdir(parents=True)
+        (template/"Content/ThirdPerson/TestMap.umap").write_bytes(b"synthetic map")
+        (template/"Content/__ExternalActors__").mkdir()
+        (template/"Content/__ExternalActors__/A.uasset").write_bytes(b"synthetic actor")
+        for pack in ("Characters", "Input", "LevelPrototyping"):
+            content = engine/"Templates/TemplateResources/High"/pack/"Content"
+            content.mkdir(parents=True)
+            (content/"Example.uasset").write_bytes(b"\x00\xff"+pack.encode())
+        return engine
+
+    def test_create_blueprint(self):
+        engine = self.local_blueprint_template()
+        options = ("--third-person-template", engine)
+        self.create("--concept-only", *options, fail=True)
+        self.create("--engine-version", "5.8", *options, fail=True)
+        self.assertFalse(self.game.exists())
+        self.create("--engine-version", "5.9", *options)
+        meta = json.loads(self.cli("handoff", self.game))
+        self.assertEqual(meta["project_type"], "blueprint")
+        self.assertEqual(meta["engine_version"], "5.9")
+        desc = json.loads((self.game/"EmberIsle.uproject").read_text("utf8"))
+        self.assertNotIn("Modules", desc)
+        self.assertEqual(desc["Plugins"][0]["Name"], "ExamplePlugin")
+        self.assertFalse((self.game/"Source").exists())
+        self.assertFalse((self.game/"Config/TemplateDefs.ini").exists())
+        self.assertFalse((self.game/"Tools/batch/playtest.json").exists())
+        for pack in ("Characters", "Input", "LevelPrototyping"):
+            blob = self.game/"Content"/pack/"Example.uasset"
+            self.assertEqual(blob.read_bytes(), b"\x00\xff"+pack.encode())
+        self.assertTrue((self.game/"Content/__ExternalActors__/A.uasset").is_file())
+        all_ini = "\n".join(p.read_text("utf8") for p in (self.game/"Config").glob("*.ini"))
+        self.assertNotRegex(all_ini, r"StartupActions|InsertPack|bAddPacks|old|TP_ThirdPersonBP")
+        self.assertIn("ProjectName=EmberIsle", all_ini)
+        self.assertIn("SimpleMapName=/Game/ThirdPerson/TestMap", all_ini)
+        self.assertNotRegex((self.game/"AGENTS.md").read_text("utf8"), r"(?i)codex|claude")
+
+    def test_scaffold_blueprint_preserves_assets_and_filters(self):
+        self.checkout()
+        engine = self.local_blueprint_template()
+        args = ("scaffold", self.card, "--engine-version", "5.9", "--third-person-template", engine)
+        attrs = self.card/".gitattributes"
+        custom = b"*.png binary\r\n*.uasset filter=lfs diff=lfs merge=lfs -text"
+        attrs.write_bytes(custom)
+        conflict = self.card/"Content/Input/Example.uasset"
+        conflict.parent.mkdir(parents=True)
+        conflict.write_bytes(b"previous")
+        self.cli(*args, fail=True)
+        self.assertEqual(attrs.read_bytes(), custom)
+        self.assertEqual(conflict.read_bytes(), b"previous")
+        self.assertFalse((self.card/"Config").exists())
+        conflict.rename(conflict.with_name("Original.uasset"))
+        pack = engine/"Templates/TemplateResources/High/Input"
+        backup = pack.with_name("missing-input")
+        pack.rename(backup)
+        self.cli(*args, fail=True)
+        self.assertEqual(attrs.read_bytes(), custom)
+        backup.rename(pack)
+        meta = json.loads(self.cli(*args))
+        self.assertEqual(meta["project_type"], "blueprint")
+        self.assertEqual(attrs.read_bytes(), custom+b"\r\n*.umap binary\r\n")
+        self.assertTrue((self.card/"Content/Input/Original.uasset").exists())
+        self.assertFalse((self.game/"Content").exists())
+        self.assertNotRegex((self.card/"AGENTS.md").read_text("utf8"), r"(?i)codex|claude")
 
     def test_conflict_detected_before_writes(self):
         self.checkout()

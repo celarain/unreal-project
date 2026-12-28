@@ -5,7 +5,7 @@ Usa la ruta de la raíz del juego en los comandos. El script trabaja con una rev
 ## Comprobar el entorno
 
 ```powershell
-$entrega = "$HOME/.codex/skills/unreal-project/scripts/deliver.py"
+$entrega = Join-Path $PWD "scripts/deliver.py"
 $juego = "E:/Projects/unreal/my-game"
 python $entrega $juego doctor
 python $entrega $juego main compile --dry-run

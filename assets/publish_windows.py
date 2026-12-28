@@ -11,7 +11,6 @@ import sys
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
 
-GAME = Path(__file__).resolve().parents[2]
 
 
 def check(ok, message):
@@ -106,6 +105,11 @@ def archive_player(folder, name, card, rev, player, package, version=None):
             shutil.copy2(source, dest)
         archive = stage/filename
         if package is None:
+            # Installed games keep user-specific runtime files out of the verified build.
+            installed = stage/"Engine/Build/InstalledProjectBuild.txt"
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            if not installed.exists():
+                installed.write_text(name+"\n", encoding="utf8")
             contents = sorted(files(stage))
             with ZipFile(archive, "x", ZIP_DEFLATED, compresslevel=5) as z:
                 for key, path in contents:
@@ -227,6 +231,7 @@ def publish(game, card, rev=None, player=None, package=None, no_latest=False, ve
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--card", type=int)
     mode.add_argument("--latest-only", type=int, metavar="NUMBER")
@@ -238,12 +243,12 @@ def main():
     if args.card is not None:
         if not args.player or not args.revision:
             parser.error("--card requires --player and --revision")
-        return publish(GAME, args.card, args.revision, args.player, no_latest=args.no_latest)
+        return publish(args.game.resolve(), args.card, args.revision, args.player, no_latest=args.no_latest)
     if args.player or args.revision or (args.latest_only is not None and args.no_latest):
         parser.error("Unexpected player, revision or --no-latest")
     if args.verify is not None:
-        return publish(GAME, args.verify, no_latest=args.no_latest, verify_only=True)
-    return publish(GAME, args.latest_only)
+        return publish(args.game.resolve(), args.verify, no_latest=args.no_latest, verify_only=True)
+    return publish(args.game.resolve(), args.latest_only)
 
 
 if __name__ == "__main__":

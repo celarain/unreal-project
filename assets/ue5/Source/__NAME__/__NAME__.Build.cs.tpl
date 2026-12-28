@@ -6,5 +6,6 @@ public class __NAME__ : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "InputCore" });
+        PrivateDependencyModuleNames.AddRange(new[] { "EngineSettings", "Json", "Slate", "SlateCore" });
     }
 }
