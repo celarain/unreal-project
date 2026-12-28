@@ -1,0 +1,16 @@
+/Binaries/
+/DerivedDataCache/
+/Intermediate/
+/Saved/
+/.vs/
+/.idea/
+/.vscode/
+/Plugins/**/Intermediate/
+*.sln
+*.slnx
+*.suo
+*.VC.db
+*.vcxproj*
+*.user
+__pycache__/
+.DS_Store

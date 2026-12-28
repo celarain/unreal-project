@@ -1,0 +1,4 @@
+interface:
+  display_name: "Unreal Project"
+  short_description: "Crear y entregar juegos en Unreal Engine 5"
+  default_prompt: "Usa $unreal-project para consultar el diario del proyecto de Unreal y continuar la tarea solicitada."
